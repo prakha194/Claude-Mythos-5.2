@@ -1,8 +1,6 @@
 import logging
-import signal
-import sys
-import asyncio                      # ← new
-from gradio_client import Client    # ← new
+import asyncio
+from gradio_client import Client
 from telegram import Update, ChatMember
 from telegram.ext import (
     ApplicationBuilder,
@@ -14,14 +12,6 @@ from telegram.ext import (
 import os
 from flask import Flask
 import threading
-
-# Handle graceful shutdown
-def signal_handler(signum, frame):
-    logging.info("Bot shutting down gracefully...")
-    sys.exit(0)
-
-signal.signal(signal.SIGINT, signal_handler)
-signal.signal(signal.SIGTERM, signal_handler)
 
 # Flask app to keep web service alive
 app = Flask(__name__)
@@ -42,9 +32,9 @@ logging.basicConfig(
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_USERNAME = "@premiumlinkers"
 
-# ---- Hugging Face Space ----
-HF_API_URL    = os.getenv("HF_API_URL")       # e.g. https://mahi-xxx.hf.space
-MAHI_PASSWORD = os.getenv("MAHI_PASSWORD")    # password field on your /chat API
+# ---- Hugging Face Space Variables ----
+HF_API_URL = os.getenv("HF_API_URL")
+MAHI_PASSWORD = os.getenv("MAHI_PASSWORD")
 
 # Function to check channel membership
 async def is_member(user_id: int, context: CallbackContext) -> bool:
@@ -100,7 +90,7 @@ async def handle_message(update: Update, context: CallbackContext):
         reply = await asyncio.to_thread(
             Client(HF_API_URL).predict, user_input, MAHI_PASSWORD, api_name="/chat"
         )
-        logging.info(f"HF response: {reply}")
+        logging.info(f"HF API response: {reply}")
     except Exception as e:
         logging.error(f"HF API error: {e}")
         reply = "Sorry, I couldn't generate a response. Please try again."
@@ -131,6 +121,9 @@ async def set_group(update: Update, context: CallbackContext):
 if __name__ == "__main__":
     logging.info("Starting bot...")
     try:
+        # FIX FOR PYTHON 3.14: Create an event loop explicitly
+        asyncio.set_event_loop(asyncio.new_event_loop())
+
         # Start Flask server in a separate thread
         flask_thread = threading.Thread(target=run_flask)
         flask_thread.daemon = True
