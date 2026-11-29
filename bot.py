@@ -34,7 +34,7 @@ CHANNEL_USERNAME = "@premiumlinkers"
 
 # ---- Hugging Face Space Variables ----
 HF_API_URL = os.getenv("HF_API_URL")
-MAHI_PASSWORD = os.getenv("MAHI_PASSWORD")
+APP_PASSWORD = os.getenv("APP_PASSWORD")  # <--- Changed here
 
 # Function to check channel membership
 async def is_member(user_id: int, context: CallbackContext) -> bool:
@@ -73,7 +73,6 @@ async def start(update: Update, context: CallbackContext):
 async def handle_message(update: Update, context: CallbackContext):
     user_id = update.message.from_user.id
 
-    # Check channel membership for every message
     if not await is_member(user_id, context):
         await update.message.reply_text(
             f"❌ Please join {CHANNEL_USERNAME} to use this bot.\n\n"
@@ -84,24 +83,23 @@ async def handle_message(update: Update, context: CallbackContext):
 
     user_input = update.message.text
 
-    # Call Hugging Face Space
     try:
         logging.info("Calling Hugging Face Space...")
+        client = Client(HF_API_URL)
         reply = await asyncio.to_thread(
-            Client(HF_API_URL).predict, user_input, MAHI_PASSWORD, api_name="/chat"
+            client.predict, user_input, APP_PASSWORD, api_name="/chat" # <--- Changed here
         )
         logging.info(f"HF API response: {reply}")
     except Exception as e:
-        logging.error(f"HF API error: {e}")
+        logging.error(f"HF API error: {e}") 
         reply = "Sorry, I couldn't generate a response. Please try again."
 
     await update.message.reply_text(reply)
 
-# Set group command
-async def set_group(update: Update, context: CallbackContext):
+# Chat command
+async def chat_command(update: Update, context: CallbackContext):
     user_id = update.message.from_user.id
 
-    # Check membership for group command too
     if not await is_member(user_id, context):
         await update.message.reply_text(
             f"❌ Please join {CHANNEL_USERNAME} to use this bot.\n\n"
@@ -109,33 +107,39 @@ async def set_group(update: Update, context: CallbackContext):
         )
         return
 
-    group_name = " ".join(context.args)
+    prompt = " ".join(context.args)
 
-    if not group_name:
-        await update.message.reply_text("Please provide a group name. Usage: /setgroup <group_name>")
+    if not prompt:
+        await update.message.reply_text("Please provide a message. Usage: /chat <your message>\n\nOr just send any normal text message!")
         return
 
-    await update.message.reply_text(f"Group '{group_name}' set. Please make the bot an admin in the group.")
+    try:
+        logging.info("Calling Hugging Face Space from /chat command...")
+        client = Client(HF_API_URL)
+        reply = await asyncio.to_thread(
+            client.predict, prompt, APP_PASSWORD, api_name="/chat" # <--- Changed here
+        )
+    except Exception as e:
+        logging.error(f"HF API error (Command): {e}")
+        reply = "Sorry, I couldn't generate a response. Please try again."
+
+    await update.message.reply_text(reply)
 
 # Main function
 if __name__ == "__main__":
     logging.info("Starting bot...")
     try:
-        # FIX FOR PYTHON 3.14: Create an event loop explicitly
         asyncio.set_event_loop(asyncio.new_event_loop())
 
-        # Start Flask server in a separate thread
         flask_thread = threading.Thread(target=run_flask)
         flask_thread.daemon = True
         flask_thread.start()
 
-        # Start the bot
         application = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
         logging.info("Bot application built successfully.")
 
-        # Handlers
         application.add_handler(CommandHandler("start", start))
-        application.add_handler(CommandHandler("setgroup", set_group))
+        application.add_handler(CommandHandler("chat", chat_command)) 
         application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
         logging.info("Starting polling...")
