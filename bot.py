@@ -10,7 +10,7 @@ from telegram.ext import (
     filters,
     CallbackContext,
 )
-from telegram.constants import ChatAction  # <--- NEW IMPORT
+from telegram.constants import ChatAction
 import os
 from flask import Flask
 import threading
@@ -35,12 +35,12 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_USERNAME = "@premiumlinkers"
 HF_API_URL = os.getenv("HF_API_URL", "").strip().rstrip("/")
 APP_PASSWORD = os.getenv("APP_PASSWORD", "")
+HF_TOKEN = os.getenv("HF_TOKEN", "") # <--- NEW
 
-# ---- NEW: Background loop to keep "typing..." alive ----
+# ---- Background loop to keep "typing..." alive ----
 async def keep_typing(chat_id: int, bot, stop_event: asyncio.Event):
     while not stop_event.is_set():
         try:
-            # Telegram clears the typing indicator after ~5 seconds, so we refresh every 4s
             await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
             await asyncio.sleep(4)
         except Exception as e:
@@ -52,9 +52,14 @@ def call_mahi_bot(prompt: str) -> str:
     endpoint = "/chat"
     post_url = f"{HF_API_URL}/gradio_api/call{endpoint}"
     
+    # Setup headers with HF Token to bypass anonymous limits
+    headers = {"Content-Type": "application/json"}
+    if HF_TOKEN:
+        headers["Authorization"] = f"Bearer {HF_TOKEN}"
+
     payload = {"data": [prompt, APP_PASSWORD]}
     try:
-        post_res = requests.post(post_url, json=payload, timeout=30)
+        post_res = requests.post(post_url, json=payload, headers=headers, timeout=30)
         post_res.raise_for_status()
         event_id = post_res.json().get("event_id")
         if not event_id:
@@ -65,7 +70,7 @@ def call_mahi_bot(prompt: str) -> str:
 
     get_url = f"{HF_API_URL}/gradio_api/call{endpoint}/{event_id}"
     try:
-        get_res = requests.get(get_url, timeout=120) 
+        get_res = requests.get(get_url, headers=headers, timeout=120) 
         get_res.raise_for_status()
         text = get_res.text
         
@@ -137,14 +142,12 @@ async def handle_message(update: Update, context: CallbackContext):
     user_input = update.message.text
     logging.info("Calling Hugging Face via HTTP requests...")
     
-    # --- TYPING INDICATOR START ---
     stop_typing = asyncio.Event()
     typing_task = asyncio.create_task(keep_typing(chat_id, context.bot, stop_typing))
     
     try:
         reply = await asyncio.to_thread(call_mahi_bot, user_input)
     finally:
-        # --- TYPING INDICATOR STOP ---
         stop_typing.set()
         await typing_task 
         
@@ -169,14 +172,12 @@ async def chat_command(update: Update, context: CallbackContext):
 
     logging.info("Calling Hugging Face from /chat command...")
     
-    # --- TYPING INDICATOR START ---
     stop_typing = asyncio.Event()
     typing_task = asyncio.create_task(keep_typing(chat_id, context.bot, stop_typing))
     
     try:
         reply = await asyncio.to_thread(call_mahi_bot, prompt)
     finally:
-        # --- TYPING INDICATOR STOP ---
         stop_typing.set()
         await typing_task
         
