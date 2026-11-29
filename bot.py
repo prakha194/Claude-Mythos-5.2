@@ -85,14 +85,15 @@ MODEL_LABELS = {
 
 # Order in which models are tried. The Hugging Face Space is always last.
 ORDERS = {
-    "maya": [M120, M20, MQWEN],
-    "kali": [M20, MQWEN, M120],
+    "Mythos 5.2": [M120, M20, MQWEN],
+    "Fable 5.2": [M20, MQWEN, M120],
 }
-BOT_NAMES = {"maya": "Maya", "kali": "Kali"}
+BOT_NAMES = {"Mythos 5.2": "Mythos 5.2", "Fable 5.2": "Fable 5.2"}
 
 DAILY_LIMIT = 50      # questions per day for normal users (admin = unlimited)
 MAX_HISTORY = 12      # messages remembered per user
 CONTEXT_MESSAGES = 6  # messages sent back to the model
+PHOTO_WAIT_SECONDS = 600  # a photo sent without a caption waits 10 minutes for the question
 
 BUSY_TEXT = "I'm a bit busy right now. Please try again in a few minutes."
 NO_IMAGE_TEXT = "I can't look at images right now. Please try again in a few minutes."
@@ -109,8 +110,8 @@ NOT_MEMBER_TEXT = (
 )
 MODE_TEXT = (
     "Choose a mode:\n\n"
-    "• Maya – best quality answers\n"
-    "• Kali – faster, lighter answers"
+    "• Mythos 5.2 – best quality answers\n"
+    "• Fable 5.2 – faster, lighter answers"
 )
 
 usage = {}        # user_id -> (day, count)
@@ -137,6 +138,10 @@ def system_prompt(name: str) -> str:
         f"You are {name}, a helpful AI assistant. "
         f"If anyone asks your name, which model you are, or who made you, answer that you are {name}, "
         f"an AI assistant built on open-source AI models. "
+        f"Users can send you photos in this chat and you can look at them. "
+        f"If someone asks whether you can see, read or analyze images or photos (even with typos), "
+        f"say yes and ask them to send the photo. If they refer to a photo that is not in the chat yet, "
+        f"ask them to send it. Never say you cannot view images. "
         f"Give clear, accurate answers. For code, give complete working examples."
     )
 
@@ -387,7 +392,7 @@ async def start(update: Update, context: CallbackContext):
             "General commands:\n"
             "/start - Start the bot\n"
             "/chat <message> - Ask a question\n"
-            "/mode - Choose Maya or Kali\n"
+            "/mode - Choose Mythos 5.2 or Fable 5.2\n"
             "/clear - Clear chat memory\n\n"
             "Admin commands:\n"
             "/health - Check all models"
@@ -403,7 +408,7 @@ async def start(update: Update, context: CallbackContext):
             f"✅ You are a member of {CHANNEL_USERNAME}\n"
             f"🎉 You can now start using the AI bot!\n\n"
             f"Just send any message to chat with AI, or send a photo to ask about it.\n\n"
-            f"You can switch between Maya and Kali with /mode."
+            f"You can switch between Mythos 5.2 and Fable 5.2 with /mode."
         )
     else:
         await update.message.reply_text(NOT_MEMBER_TEXT)
@@ -413,8 +418,33 @@ async def process_text(update: Update, context: CallbackContext, text: str):
     if not await gate(update, context):
         return
 
-    mode = context.user_data.get("mode", "maya")
+    mode = context.user_data.get("mode", "Mythos 5.2")
     hist = context.user_data.setdefault("hist", [])
+
+    # A photo was sent earlier without a caption: answer this message about that photo
+    pending = context.user_data.pop("pending_photo", None)
+    if pending and time.time() - pending["time"] < PHOTO_WAIT_SECONDS:
+        try:
+            reply = await run_with_typing(
+                update.effective_chat.id,
+                context.bot,
+                get_photo_answer,
+                mode,
+                pending["b64"],
+                pending["mime"],
+                text,
+            )
+        except Exception as e:
+            logging.error(f"Photo follow-up failed: {e}")
+            context.user_data["pending_photo"] = pending  # keep it so they can retry
+            await update.message.reply_text(NO_IMAGE_TEXT)
+            return
+        hist.append({"role": "user", "content": f"[photo] {text}"})
+        hist.append({"role": "assistant", "content": reply})
+        del hist[:-MAX_HISTORY]
+        await reply_long(update, reply)
+        return
+
     try:
         reply = await run_with_typing(
             update.effective_chat.id, context.bot, get_text_answer, mode, list(hist), text
@@ -447,24 +477,45 @@ async def chat_command(update: Update, context: CallbackContext):
     await process_text(update, context, prompt)
 
 
+async def download_image(update: Update):
+    if update.message.photo:
+        tg_file = await update.message.photo[-1].get_file()
+        mime = "image/jpeg"
+    else:
+        doc = update.message.document
+        tg_file = await doc.get_file()
+        mime = doc.mime_type or "image/jpeg"
+    data = bytes(await tg_file.download_as_bytearray())
+    return base64.b64encode(data).decode(), mime
+
+
 async def handle_photo(update: Update, context: CallbackContext):
+    caption = update.message.caption
+
+    # No caption: save the photo and ask what the user wants to know
+    if not caption:
+        if not await member_only(update, context):
+            return
+        try:
+            b64, mime = await download_image(update)
+        except Exception as e:
+            logging.error(f"Could not download photo: {e}")
+            await update.message.reply_text(NO_IMAGE_TEXT)
+            return
+        context.user_data["pending_photo"] = {"b64": b64, "mime": mime, "time": time.time()}
+        await update.message.reply_text(
+            "Got your photo! 📷 What would you like to know about it?"
+        )
+        return
+
     if not await gate(update, context):
         return
 
-    mode = context.user_data.get("mode", "maya")
+    mode = context.user_data.get("mode", "Mythos 5.2")
     hist = context.user_data.setdefault("hist", [])
-    caption = update.message.caption or "Describe this image."
 
     try:
-        if update.message.photo:
-            tg_file = await update.message.photo[-1].get_file()
-            mime = "image/jpeg"
-        else:
-            doc = update.message.document
-            tg_file = await doc.get_file()
-            mime = doc.mime_type or "image/jpeg"
-        data = bytes(await tg_file.download_as_bytearray())
-        b64 = base64.b64encode(data).decode()
+        b64, mime = await download_image(update)
 
         reply = await run_with_typing(
             update.effective_chat.id, context.bot, get_photo_answer, mode, b64, mime, caption
@@ -486,8 +537,8 @@ def mode_keyboard(current: str) -> InlineKeyboardMarkup:
 
     return InlineKeyboardMarkup(
         [[
-            InlineKeyboardButton(label("maya"), callback_data="mode_maya"),
-            InlineKeyboardButton(label("kali"), callback_data="mode_kali"),
+            InlineKeyboardButton(label("Mythos 5.2"), callback_data="mode_Mythos 5.2"),
+            InlineKeyboardButton(label("Fable 5.2"), callback_data="mode_Fable 5.2"),
         ]]
     )
 
@@ -495,7 +546,7 @@ def mode_keyboard(current: str) -> InlineKeyboardMarkup:
 async def mode_command(update: Update, context: CallbackContext):
     if not await member_only(update, context):
         return
-    current = context.user_data.get("mode", "maya")
+    current = context.user_data.get("mode", "Mythos 5.2")
     await update.message.reply_text(MODE_TEXT, reply_markup=mode_keyboard(current))
 
 
@@ -538,7 +589,7 @@ async def health_command(update: Update, context: CallbackContext):
 GENERAL_COMMANDS = [
     BotCommand("start", "Start the bot"),
     BotCommand("chat", "Ask a question"),
-    BotCommand("mode", "Choose Maya or Kali"),
+    BotCommand("mode", "Choose Mythos 5.2 or Fable 5.2"),
     BotCommand("clear", "Clear chat memory"),
 ]
 ADMIN_COMMANDS = GENERAL_COMMANDS + [BotCommand("health", "Check all models")]
