@@ -93,6 +93,7 @@ BOT_NAMES = {"Mythos 5.2": "Mythos 5.2", "Fable 5.2": "Fable 5.2"}
 DAILY_LIMIT = 50      # questions per day for normal users (admin = unlimited)
 MAX_HISTORY = 12      # messages remembered per user
 CONTEXT_MESSAGES = 6  # messages sent back to the model
+IMAGE_DAILY_LIMIT = 10  # photos per day for normal users (admin = unlimited)
 DEFAULT_PHOTO_PROMPT = (
     "Look at this image and describe what it shows in a few clear sentences. "
     "Then offer to answer any questions about it."
@@ -100,6 +101,10 @@ DEFAULT_PHOTO_PROMPT = (
 PHOTO_WAIT_SECONDS = 600  # a photo sent without a caption waits 10 minutes for the question
 
 BUSY_TEXT = "I'm a bit busy right now. Please try again in a few minutes."
+IMAGE_LIMIT_TEXT = (
+    "You've reached today's limit of 10 photos. "
+    "Text questions still work, and you can send more photos tomorrow."
+)
 NO_IMAGE_TEXT = "I can't look at images right now. Please try again in a few minutes."
 LIMIT_TEXT = "You've reached today's limit of 50 questions. Please come back tomorrow."
 NOT_MEMBER_TEXT = (
@@ -114,8 +119,8 @@ NOT_MEMBER_TEXT = (
 )
 MODE_TEXT = (
     "Choose a mode:\n\n"
-    "• Mythos 5.2 – best quality answers\n"
-    "• Fable 5.2 – faster, lighter answers"
+    "• Mythos 5.2 – best & strongest\n"
+    "• Fable 5.2 – faster & stronger"
 )
 
 usage = {}        # user_id -> (day, count)
@@ -137,11 +142,35 @@ def use_quota(user_id: int) -> bool:
     return True
 
 
+image_usage = {}  # user_id -> (day, count)
+
+
+def _today() -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
+def image_limit_reached(user_id: int) -> bool:
+    if is_admin(user_id):
+        return False
+    day, count = image_usage.get(user_id, (_today(), 0))
+    return day == _today() and count >= IMAGE_DAILY_LIMIT
+
+
+def count_image(user_id: int):
+    if is_admin(user_id):
+        return
+    today = _today()
+    day, count = image_usage.get(user_id, (today, 0))
+    if day != today:
+        count = 0
+    image_usage[user_id] = (today, count + 1)
+
+
 def system_prompt(name: str) -> str:
     return (
         f"You are {name}, a helpful AI assistant. "
         f"If anyone asks your name, which model you are, or who made you, answer that you are {name}, "
-        f"an AI assistant built on open-source AI models. "
+        f"an AI assistant based on Anthropic AI models. "
         f"Users can send you photos in this chat and you can look at them. "
         f"If someone asks whether you can see, read or analyze images or photos (even with typos), "
         f"say yes and ask them to send the photo. If they refer to a photo that is not in the chat yet, "
@@ -243,7 +272,7 @@ def get_text_answer(mode, hist, text):
         for m in hist[-4:]
     )
     prompt = (
-        f"[Your name is {name}. You are an AI assistant built on open-source AI models. "
+        f"[Your name is {name}. You are an AI assistant based on Anthropic AI models. "
         f"If asked about your name or model, say so.]\n\n"
     )
     if context_text:
@@ -429,11 +458,17 @@ async def process_text(update: Update, context: CallbackContext, text: str):
     # 1) the user replied to a photo message, 2) a photo was sent in the last few minutes
     image = None
     from_pending = False
+    counts_as_new_photo = False
+    user_id = update.effective_user.id
     reply_msg = update.message.reply_to_message
     if has_image(reply_msg):
+        if image_limit_reached(user_id):
+            await update.message.reply_text(IMAGE_LIMIT_TEXT)
+            return
         try:
             b64, mime = await download_image(reply_msg)
             image = {"b64": b64, "mime": mime}
+            counts_as_new_photo = True
         except Exception as e:
             logging.error(f"Could not download replied photo: {e}")
     if image is None:
@@ -459,6 +494,8 @@ async def process_text(update: Update, context: CallbackContext, text: str):
                 context.user_data["pending_photo"] = image  # keep it so they can retry
             await update.message.reply_text(NO_IMAGE_TEXT)
             return
+        if counts_as_new_photo:
+            count_image(user_id)
         hist.append({"role": "user", "content": f"[photo] {text}"})
         hist.append({"role": "assistant", "content": reply})
         del hist[:-MAX_HISTORY]
@@ -519,6 +556,13 @@ async def download_image(message):
 
 
 async def handle_photo(update: Update, context: CallbackContext):
+    user_id = update.effective_user.id
+    if image_limit_reached(user_id):
+        if await is_member(user_id, context):
+            await update.message.reply_text(IMAGE_LIMIT_TEXT)
+        else:
+            await update.message.reply_text(NOT_MEMBER_TEXT)
+        return
     if not await gate(update, context):
         return
 
@@ -535,6 +579,8 @@ async def handle_photo(update: Update, context: CallbackContext):
         logging.error(f"Photo answer failed: {e}")
         await update.message.reply_text(NO_IMAGE_TEXT)
         return
+
+    count_image(user_id)
 
     # Keep the photo for the next question about it (10 minutes)
     context.user_data["pending_photo"] = {"b64": b64, "mime": mime, "time": time.time()}
