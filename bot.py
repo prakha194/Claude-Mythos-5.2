@@ -93,6 +93,10 @@ BOT_NAMES = {"Mythos 5.2": "Mythos 5.2", "Fable 5.2": "Fable 5.2"}
 DAILY_LIMIT = 50      # questions per day for normal users (admin = unlimited)
 MAX_HISTORY = 12      # messages remembered per user
 CONTEXT_MESSAGES = 6  # messages sent back to the model
+DEFAULT_PHOTO_PROMPT = (
+    "Look at this image and describe what it shows in a few clear sentences. "
+    "Then offer to answer any questions about it."
+)
 PHOTO_WAIT_SECONDS = 600  # a photo sent without a caption waits 10 minutes for the question
 
 BUSY_TEXT = "I'm a bit busy right now. Please try again in a few minutes."
@@ -421,22 +425,38 @@ async def process_text(update: Update, context: CallbackContext, text: str):
     mode = context.user_data.get("mode", "Mythos 5.2")
     hist = context.user_data.setdefault("hist", [])
 
-    # A photo was sent earlier without a caption: answer this message about that photo
-    pending = context.user_data.pop("pending_photo", None)
-    if pending and time.time() - pending["time"] < PHOTO_WAIT_SECONDS:
+    # Is there a photo this message is about?
+    # 1) the user replied to a photo message, 2) a photo was sent in the last few minutes
+    image = None
+    from_pending = False
+    reply_msg = update.message.reply_to_message
+    if has_image(reply_msg):
+        try:
+            b64, mime = await download_image(reply_msg)
+            image = {"b64": b64, "mime": mime}
+        except Exception as e:
+            logging.error(f"Could not download replied photo: {e}")
+    if image is None:
+        pending = context.user_data.pop("pending_photo", None)
+        if pending and time.time() - pending["time"] < PHOTO_WAIT_SECONDS:
+            image = pending
+            from_pending = True
+
+    if image:
         try:
             reply = await run_with_typing(
                 update.effective_chat.id,
                 context.bot,
                 get_photo_answer,
                 mode,
-                pending["b64"],
-                pending["mime"],
+                image["b64"],
+                image["mime"],
                 text,
             )
         except Exception as e:
             logging.error(f"Photo follow-up failed: {e}")
-            context.user_data["pending_photo"] = pending  # keep it so they can retry
+            if from_pending:
+                context.user_data["pending_photo"] = image  # keep it so they can retry
             await update.message.reply_text(NO_IMAGE_TEXT)
             return
         hist.append({"role": "user", "content": f"[photo] {text}"})
@@ -477,12 +497,21 @@ async def chat_command(update: Update, context: CallbackContext):
     await process_text(update, context, prompt)
 
 
-async def download_image(update: Update):
-    if update.message.photo:
-        tg_file = await update.message.photo[-1].get_file()
+def has_image(message) -> bool:
+    if not message:
+        return False
+    if message.photo:
+        return True
+    doc = message.document
+    return bool(doc and (doc.mime_type or "").startswith("image/"))
+
+
+async def download_image(message):
+    if message.photo:
+        tg_file = await message.photo[-1].get_file()
         mime = "image/jpeg"
     else:
-        doc = update.message.document
+        doc = message.document
         tg_file = await doc.get_file()
         mime = doc.mime_type or "image/jpeg"
     data = bytes(await tg_file.download_as_bytearray())
@@ -490,33 +519,15 @@ async def download_image(update: Update):
 
 
 async def handle_photo(update: Update, context: CallbackContext):
-    caption = update.message.caption
-
-    # No caption: save the photo and ask what the user wants to know
-    if not caption:
-        if not await member_only(update, context):
-            return
-        try:
-            b64, mime = await download_image(update)
-        except Exception as e:
-            logging.error(f"Could not download photo: {e}")
-            await update.message.reply_text(NO_IMAGE_TEXT)
-            return
-        context.user_data["pending_photo"] = {"b64": b64, "mime": mime, "time": time.time()}
-        await update.message.reply_text(
-            "Got your photo! 📷 What would you like to know about it?"
-        )
-        return
-
     if not await gate(update, context):
         return
 
     mode = context.user_data.get("mode", "Mythos 5.2")
     hist = context.user_data.setdefault("hist", [])
+    caption = update.message.caption or DEFAULT_PHOTO_PROMPT
 
     try:
-        b64, mime = await download_image(update)
-
+        b64, mime = await download_image(update.message)
         reply = await run_with_typing(
             update.effective_chat.id, context.bot, get_photo_answer, mode, b64, mime, caption
         )
@@ -524,6 +535,9 @@ async def handle_photo(update: Update, context: CallbackContext):
         logging.error(f"Photo answer failed: {e}")
         await update.message.reply_text(NO_IMAGE_TEXT)
         return
+
+    # Keep the photo for the next question about it (10 minutes)
+    context.user_data["pending_photo"] = {"b64": b64, "mime": mime, "time": time.time()}
 
     hist.append({"role": "user", "content": f"[photo] {caption}"})
     hist.append({"role": "assistant", "content": reply})
