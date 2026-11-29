@@ -1,6 +1,7 @@
 import logging
 import asyncio
-from gradio_client import Client
+import requests
+import json
 from telegram import Update, ChatMember
 from telegram.ext import (
     ApplicationBuilder,
@@ -33,8 +34,53 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_USERNAME = "@premiumlinkers"
 
 # ---- Hugging Face Space Variables ----
-HF_API_URL = os.getenv("HF_API_URL")
-APP_PASSWORD = os.getenv("APP_PASSWORD")  # <--- Changed here
+HF_API_URL = os.getenv("HF_API_URL", "").strip().rstrip("/")
+APP_PASSWORD = os.getenv("APP_PASSWORD", "")
+
+# ---- NEW: Custom function to mimic the website's fetch request ----
+def call_mahi_bot(prompt: str) -> str:
+    endpoint = "/chat"
+    post_url = f"{HF_API_URL}/gradio_api/call{endpoint}"
+    
+    # 1. Send the message to start the job
+    payload = {"data": [prompt, APP_PASSWORD]}
+    try:
+        post_res = requests.post(post_url, json=payload, timeout=30)
+        post_res.raise_for_status()
+        event_id = post_res.json().get("event_id")
+        if not event_id:
+            return "Error: No event ID returned from Hugging Face."
+    except Exception as e:
+        logging.error(f"HF POST error: {e}")
+        return f"Error connecting to AI: {e}"
+
+    # 2. Wait for the AI to finish thinking and get the result
+    get_url = f"{HF_API_URL}/gradio_api/call{endpoint}/{event_id}"
+    try:
+        # Timeout is 120s to allow the Space to wake up
+        get_res = requests.get(get_url, timeout=120) 
+        get_res.raise_for_status()
+        text = get_res.text
+        
+        # 3. Parse the stream (exactly like your website does)
+        lines = text.split("\n")
+        reply = "No response generated."
+        for i, line in enumerate(lines):
+            if line.startswith("event: complete"):
+                data_line = lines[i + 1]
+                if data_line.startswith("data: "):
+                    parsed = json.loads(data_line[6:])
+                    reply = parsed[0] if isinstance(parsed, list) else parsed
+                    break
+            elif line.startswith("event: error"):
+                data_line = lines[i + 1]
+                if data_line.startswith("data: "):
+                    parsed = json.loads(data_line[6:])
+                    return f"AI Error: {parsed}"
+        return reply
+    except Exception as e:
+        logging.error(f"HF GET error: {e}")
+        return f"Error waiting for AI: {e}"
 
 # Function to check channel membership
 async def is_member(user_id: int, context: CallbackContext) -> bool:
@@ -82,18 +128,10 @@ async def handle_message(update: Update, context: CallbackContext):
         return
 
     user_input = update.message.text
-
-    try:
-        logging.info("Calling Hugging Face Space...")
-        client = Client(HF_API_URL)
-        reply = await asyncio.to_thread(
-            client.predict, user_input, APP_PASSWORD, api_name="/chat" # <--- Changed here
-        )
-        logging.info(f"HF API response: {reply}")
-    except Exception as e:
-        logging.error(f"HF API error: {e}") 
-        reply = "Sorry, I couldn't generate a response. Please try again."
-
+    logging.info("Calling Hugging Face via HTTP requests...")
+    
+    # Use asyncio.to_thread so the bot doesn't freeze while waiting 30s
+    reply = await asyncio.to_thread(call_mahi_bot, user_input)
     await update.message.reply_text(reply)
 
 # Chat command
@@ -108,21 +146,12 @@ async def chat_command(update: Update, context: CallbackContext):
         return
 
     prompt = " ".join(context.args)
-
     if not prompt:
         await update.message.reply_text("Please provide a message. Usage: /chat <your message>\n\nOr just send any normal text message!")
         return
 
-    try:
-        logging.info("Calling Hugging Face Space from /chat command...")
-        client = Client(HF_API_URL)
-        reply = await asyncio.to_thread(
-            client.predict, prompt, APP_PASSWORD, api_name="/chat" # <--- Changed here
-        )
-    except Exception as e:
-        logging.error(f"HF API error (Command): {e}")
-        reply = "Sorry, I couldn't generate a response. Please try again."
-
+    logging.info("Calling Hugging Face from /chat command...")
+    reply = await asyncio.to_thread(call_mahi_bot, prompt)
     await update.message.reply_text(reply)
 
 # Main function
