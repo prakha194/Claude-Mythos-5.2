@@ -10,6 +10,7 @@ from telegram.ext import (
     filters,
     CallbackContext,
 )
+from telegram.constants import ChatAction  # <--- NEW IMPORT
 import os
 from flask import Flask
 import threading
@@ -32,17 +33,25 @@ logging.basicConfig(
 # Load environment variables
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_USERNAME = "@premiumlinkers"
-
-# ---- Hugging Face Space Variables ----
 HF_API_URL = os.getenv("HF_API_URL", "").strip().rstrip("/")
 APP_PASSWORD = os.getenv("APP_PASSWORD", "")
 
-# ---- NEW: Custom function to mimic the website's fetch request ----
+# ---- NEW: Background loop to keep "typing..." alive ----
+async def keep_typing(chat_id: int, bot, stop_event: asyncio.Event):
+    while not stop_event.is_set():
+        try:
+            # Telegram clears the typing indicator after ~5 seconds, so we refresh every 4s
+            await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+            await asyncio.sleep(4)
+        except Exception as e:
+            logging.error(f"Error sending chat action: {e}")
+            await asyncio.sleep(1)
+
+# ---- Hugging Face HTTP Request ----
 def call_mahi_bot(prompt: str) -> str:
     endpoint = "/chat"
     post_url = f"{HF_API_URL}/gradio_api/call{endpoint}"
     
-    # 1. Send the message to start the job
     payload = {"data": [prompt, APP_PASSWORD]}
     try:
         post_res = requests.post(post_url, json=payload, timeout=30)
@@ -54,15 +63,12 @@ def call_mahi_bot(prompt: str) -> str:
         logging.error(f"HF POST error: {e}")
         return f"Error connecting to AI: {e}"
 
-    # 2. Wait for the AI to finish thinking and get the result
     get_url = f"{HF_API_URL}/gradio_api/call{endpoint}/{event_id}"
     try:
-        # Timeout is 120s to allow the Space to wake up
         get_res = requests.get(get_url, timeout=120) 
         get_res.raise_for_status()
         text = get_res.text
         
-        # 3. Parse the stream (exactly like your website does)
         lines = text.split("\n")
         reply = "No response generated."
         for i, line in enumerate(lines):
@@ -118,6 +124,7 @@ async def start(update: Update, context: CallbackContext):
 # Handle messages
 async def handle_message(update: Update, context: CallbackContext):
     user_id = update.message.from_user.id
+    chat_id = update.message.chat_id
 
     if not await is_member(user_id, context):
         await update.message.reply_text(
@@ -130,13 +137,23 @@ async def handle_message(update: Update, context: CallbackContext):
     user_input = update.message.text
     logging.info("Calling Hugging Face via HTTP requests...")
     
-    # Use asyncio.to_thread so the bot doesn't freeze while waiting 30s
-    reply = await asyncio.to_thread(call_mahi_bot, user_input)
+    # --- TYPING INDICATOR START ---
+    stop_typing = asyncio.Event()
+    typing_task = asyncio.create_task(keep_typing(chat_id, context.bot, stop_typing))
+    
+    try:
+        reply = await asyncio.to_thread(call_mahi_bot, user_input)
+    finally:
+        # --- TYPING INDICATOR STOP ---
+        stop_typing.set()
+        await typing_task 
+        
     await update.message.reply_text(reply)
 
 # Chat command
 async def chat_command(update: Update, context: CallbackContext):
     user_id = update.message.from_user.id
+    chat_id = update.message.chat_id
 
     if not await is_member(user_id, context):
         await update.message.reply_text(
@@ -151,7 +168,18 @@ async def chat_command(update: Update, context: CallbackContext):
         return
 
     logging.info("Calling Hugging Face from /chat command...")
-    reply = await asyncio.to_thread(call_mahi_bot, prompt)
+    
+    # --- TYPING INDICATOR START ---
+    stop_typing = asyncio.Event()
+    typing_task = asyncio.create_task(keep_typing(chat_id, context.bot, stop_typing))
+    
+    try:
+        reply = await asyncio.to_thread(call_mahi_bot, prompt)
+    finally:
+        # --- TYPING INDICATOR STOP ---
+        stop_typing.set()
+        await typing_task
+        
     await update.message.reply_text(reply)
 
 # Main function
